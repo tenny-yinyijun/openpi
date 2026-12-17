@@ -1123,6 +1123,23 @@ _CONFIGS = [
         val_fraction=0.05,
         val_interval=1000,
     ),
+    # Base policy of the pack-lunch DAgger tasks (final_pack_*), copied verbatim from ~/workspace/openpi, where
+    # pre0911 @10000 was trained. state_dropout is 0 there, so serving is identical under this checkout.
+    TrainConfig(
+        name="pi05_pack_lunch",  # BimanualPackLunch, 200 teleop eps (ruggles)
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/pack_lunch_cartesian",
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        batch_size=32,
+        val_fraction=0.05,
+        val_interval=1000,
+        save_interval=5000,
+        keep_period=10_000,
+    ),
     #
     # Policy DAgger: continue pi05_bike_rotor_v5 on the corrections collected against it,
     # mixed 50/50 with demonstrations. Both decisions DAGGER_PI05.md S6 flags as
@@ -1235,6 +1252,562 @@ _CONFIGS = [
         val_fraction=0.05,
         val_interval=250,
     ),
+    #
+    # Policy DAgger on clean spill, ROUND 2: the union of r1 (5 legacy anchors) and the
+    # 2026-08-31 session on distractor anchors 00-09. Same recipe and same base policy as
+    # pi05_clean_spill_dagger -- it is kept as a separate config, rather than edited, so
+    # r1's dataset and checkpoints stay reproducible.
+    #
+    # The step budget IS resized, unlike the copy-paste that pi05_breakfast_table_dagger
+    # warns about. r1's mix50 was ~3.6k frames = ~112 steps/epoch, and 2k steps bought it
+    # ~18 epochs. mix50_v2 is 9,161 frames (4,428 dagger + 4,733 demo) = ~286 steps/epoch
+    # at batch 32, so 2k steps would be only ~7 epochs. 5k keeps the ~18 epochs r1 had.
+    # Read the val loss before trusting that number -- it is scaled, not measured.
+    TrainConfig(
+        name="pi05_clean_spill_dagger_v2",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_dagger_mix50_v2",
+            # Pinned to the ORIGINAL asset for the same reason as r1: a new repo_id has no
+            # stats of its own, and assets_dir defaulting to this config's name would be
+            # swallowed as a FileNotFoundError and train UNNORMALIZED.
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        # CONTINUE the policy every take in both sessions was collected against.
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=1e-5,
+            decay_steps=5_000,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=5_000,
+        batch_size=32,
+        # 250, not 1_000: this job has been killed twice by an environmental mmap-exhaustion
+        # crash in the video decoder, and at save_interval=1_000 the second crash (step
+        # ~1_840) threw away 840 steps because the only checkpoint on disk was 1_000.
+        save_interval=250,
+        val_fraction=0.05,
+        val_interval=250,
+    ),
+    #
+    # The 8-GPU form of pi05_clean_spill_dagger_v2. Same data, same starting weights, same
+    # pinned norm stats -- only the parallelism and the things the batch size forces.
+    #
+    # PARALLELISM: fsdp_devices=2, i.e. a 4x2 mesh. openpi's mesh is
+    # (device_count // fsdp_devices, fsdp_devices) over (batch, fsdp), so 8 devices at
+    # fsdp_devices=2 is 4-way DATA parallel x 2-way STATE sharding.
+    #
+    # fsdp_devices=1 (pure 8-way DP) was tried first and OOM'd on every co-tenanted GPU,
+    # short by 16.65 GiB. The reason is the point of this comment: pure data parallelism
+    # REPLICATES the whole train_state on every device, so going 1 -> 8 GPUs saves no
+    # parameter memory at all; it only divides the activations. The train_state here is
+    # ~37.5 GB (params + optimizer, per the checkpoint restore log) against ~33 GB of
+    # activations at batch 32 -- so the replicated term is the LARGER one, and sharding it
+    # is what makes the batch affordable.
+    #
+    # BATCH 128 on the 4-wide data axis = 32/device, exactly the per-device batch the
+    # single-GPU config was measured at (~70.2 GB peak, XLA's own rematerialization
+    # warning). Same activations, half the state => ~52 GB/device, which fits the ~65 GB
+    # free on a node whose GPUs are not all idle. train.py also requires
+    # batch_size % device_count == 0.
+    #
+    # LR 2e-5 = 1e-5 * sqrt(128/32). SQRT, not linear (which would be 4e-5): this is a short
+    # low-LR CONTINUATION of an already-trained policy, so the failure mode of too much LR is
+    # damaging what pi0.5 already knows, not slow convergence. Revisit if val plateaus early.
+    #
+    # 1,500 steps ~= 21 epochs over the 9,161-frame mix at batch 128 (~72 steps/epoch),
+    # comparable to the ~18 epochs the 1-GPU config targets. Same caveat: scaled, not
+    # measured -- read the val curve.
+    TrainConfig(
+        name="pi05_clean_spill_dagger_v2_8gpu",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_dagger_mix50_v2",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=2e-5,
+            decay_steps=1_500,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=1_500,
+        batch_size=128,
+        fsdp_devices=2,
+        save_interval=250,
+        val_fraction=0.05,
+        val_interval=100,
+    ),
+    #
+    # Clean-spill DAgger round 3 -- the FIRST round on the hand-picked 25/10 suite, i.e. registry
+    # task `final_tri_spill` r1 (session 20260913_214804, 51 takes over all 25 train anchors,
+    # 2,591 blocks of which 691 human). A THIRD config rather than an edit of _v2, for the same
+    # reason _v2 was not an edit of the original: _v2's dataset and checkpoints stay reproducible.
+    #
+    # Everything load-bearing is unchanged from _v2_8gpu, deliberately -- same starting weights
+    # (pi05_clean_spill_v2_3999, the policy all 51 takes were collected against), same pinned
+    # norm stats, and the same PER-DEVICE batch of 32. Only the repo_id, the device count and the
+    # step budget move, so a v2-vs-v3 comparison is a comparison of the DATA.
+    #
+    # SIX devices, not eight, and that is why the batch is 96 rather than 128. The 8-device form
+    # was launched first on dgx08 and died at step 0 with `ncclGroupEnd() ... Cuda failure 2 'out
+    # of memory'`: one of the eight GPUs had 24 GB of another user's job on it, and
+    # XLA_PYTHON_CLIENT_MEM_FRACTION=0.75 preallocates 60 GB on EVERY visible device, which does
+    # not fit in that GPU's remaining 56 GB. The fix is to hand the job only empty devices.
+    # The mesh is (device_count // fsdp_devices, fsdp_devices) = (3, 2), so batch 96 keeps
+    # 96/3 = 32 per device -- the exact per-device batch _v2 was measured at (~52 GB/device with
+    # the state sharded). Give it 8 empty GPUs and batch 128 is the better setting; on a
+    # co-tenanted node, pick the batch from the number of EMPTY devices, not the number present.
+    #
+    # LR 1.73e-5 = 1e-5 * sqrt(96/32), the same sqrt rule (not linear) and for the same reason as
+    # _v2_8gpu: this is a short low-LR continuation, so the risk of too much LR is damaging what
+    # pi0.5 already knows.
+    #
+    # 4,000 STEPS, re-derived rather than copied: mix50_v3 is 20,529 rows (10,211 correction +
+    # 10,318 demo, 50.3% demo) = ~214 steps/epoch at batch 96, so 4,000 is ~18.7 epochs -- the
+    # same ~18-21 epochs r1 and r2 were sized to. r2's 1,500 would be only ~7 here.
+    # Still SCALED ARITHMETIC, not a measured optimum: r2's val was still descending at its last
+    # recorded step while r1's bottomed at 250, so read the val curve and pick a checkpoint by it
+    # rather than assuming the last one is best.
+    #
+    # keep_period=1_000, NOT the default 5_000, and this is the one line that stops that from
+    # being impossible: the manager runs max_to_keep=1, so at the default nothing below step
+    # 5,000 is ever permanent and a 4,000-step run ends with exactly ONE checkpoint on disk --
+    # which is how r1 ended up with only step 1000 to evaluate. This keeps 1k/2k/3k/4k (42 GB
+    # each) alongside the rolling latest.
+    TrainConfig(
+        name="pi05_clean_spill_dagger_v3_6gpu",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_dagger_mix50_v3",
+            # Pinned to the ORIGINAL asset, as in _v1/_v2: a fresh repo_id has no stats of its
+            # own, assets_dir defaulting to this config's name would be swallowed by
+            # _load_norm_stats as a FileNotFoundError and train UNNORMALIZED, and recomputing
+            # from correction-heavy frames would move pi0.5's quantiles out from under an
+            # already-trained action head. Do not run compute_norm_stats.py for this config.
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=1.73e-5,
+            decay_steps=4_000,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=4_000,
+        batch_size=96,
+        # NOT optional -- see the _v2_8gpu comment above: pure DP (fsdp_devices=1) replicates the
+        # ~37.5 GB train_state on every device and OOM'd, while sharding it 2-way halves it.
+        fsdp_devices=2,
+        save_interval=250,
+        keep_period=1_000,
+        val_fraction=0.05,
+        val_interval=100,
+    ),
+    #
+    # THE SHORT FORM OF THE ABOVE, and the one to actually use. Added 2026-09-14 after the 4,000-
+    # step run finished, because its val curve says the step budget every config in this family
+    # inherits is roughly 10x too long for this round. Measured, on 995 held-out frames:
+    #
+    #   step  100     200     300     400     600    1000    2000    3000    3900
+    #   val  0.0372  0.0360  0.0369  0.0400  0.0442  0.0500  0.0682  0.0793  0.0876
+    #
+    # while train loss fell 0.0284 -> 0.0031. That is a clean overfit: the minimum is at ~200
+    # steps = 19.2k samples = UNDER ONE EPOCH of the 20,529-row mixture, and by 3,900 val is 2.4x
+    # its minimum. The 18-21 "epochs" the family is sized to is simply the wrong target here.
+    #
+    # THE VAL SPLIT IS NOT A DEMO-ONLY SPLIT, which is what makes that reading safe: openpi holds
+    # out episodes {26, 29, 33, 55} of 77 (seeded permutation, seed=42), and the mixture writes
+    # the 51 correction takes first, so THREE of the four are held-out DAgger takes and one is a
+    # demo. The rise is failure to generalize to unseen corrections, not just drift off the demos.
+    #
+    # So: 400 steps, cosine-annealed to 1e-6 across those 400 rather than stopped mid-schedule at
+    # step 200 of a 4,000-step decay (the long run's step-200 weights are NOT this run's step-200
+    # weights -- there the LR was still near peak). warmup 50, not 100, because 100 of 400 steps
+    # spent warming up is a quarter of the run. save_interval=50 with keep_period=100 keeps
+    # 100/200/300/399 permanently, which brackets the measured minimum; every kept checkpoint is
+    # 42 GB, which is the reason not to keep all eight.
+    #
+    # STILL WORTH TESTING, and not tested here: whether the early minimum means "too many steps"
+    # or "too much LR". peak_lr is the sqrt-scaled 1.73e-5; a lower peak over more steps may find
+    # a better minimum than 0.0360. Also note r1's spill val bottomed at 250 and its fine-tune was
+    # a rollout WASH, so a val minimum is a checkpoint-selection signal, not evidence of a
+    # behavioural win -- that still takes the paired anchor eval.
+    TrainConfig(
+        name="pi05_clean_spill_dagger_v3_6gpu_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_dagger_mix50_v3",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=100,
+        val_fraction=0.05,
+        # 50, not 100: the whole run is 400 steps, and the curve above is flat enough near its
+        # minimum (0.0360-0.0372 over 100-300) that 100-step resolution cannot separate them.
+        val_interval=50,
+    ),
+    #
+    # Agent-DAgger baseline on clean spill (2026-11-16): the SAME recipe as the human arm's
+    # pi05_clean_spill_dagger_v3_6gpu_short (same init, steps, batch, LR, pinned norm stats),
+    # only the corrections differ -- an LLM agent intervened instead of a SpaceMouse operator
+    # (open-world scripts/agent_dagger.py, registry task final_tri_spill_agent). keep_period ==
+    # save_interval so every 50-step checkpoint survives (the human run lost its step-150 min).
+    TrainConfig(
+        name="pi05_clean_spill_agent_dagger_v1_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_agent_dagger_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    #
+    # Agent-DAgger, same recipe as _v1 / the human arm (pi05_clean_spill_dagger_v3_6gpu_short).
+    # r2 = v3 agent round (mug grasps commanded geometrically), reviewer + geometric cuts.
+    TrainConfig(
+        name="pi05_clean_spill_agent_dagger_v2_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_agent_dagger_mix50_v2",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    # r3 = same raw v3 takes, human-reviewed curation (open-world registry final_tri_spill_agent r3).
+    TrainConfig(
+        name="pi05_clean_spill_agent_dagger_v3_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_agent_dagger_mix50_v3",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    # r4 = r3 minus the pre-takeover policy blocks (THE trained agent arm; open-world registry r4).
+    TrainConfig(
+        name="pi05_clean_spill_agent_dagger_v4_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_agent_dagger_mix50_v4",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    # r5 = r3 + agent grasps trimmed to the inward insertion (no back-off) (open-world registry r5).
+    TrainConfig(
+        name="pi05_clean_spill_agent_dagger_v5_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_agent_dagger_mix50_v5",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    # r6 = r5 + no-op intervener blocks cut out (open-world registry r6).
+    TrainConfig(
+        name="pi05_clean_spill_agent_dagger_v6_short",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_agent_dagger_mix50_v6",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    # >>> WM-DAgger clean spill (2026-12-15) >>>
+    # WM-DAgger (world-model recovery trajectories, no policy in the loop; open-world
+    # scripts/wm_dagger/spill_*.py): 2 kept out-and-back recovery episodes per final_tri_clean_spill
+    # TRAIN init, rendered in the student_bkv WM, + real demo continuation; mixed 50/50 with demos.
+    # Same recipe as pi05_clean_spill_agent_dagger_v4_short. NOTE the name has no "_dagger" token, so
+    # the SageMaker launcher does NOT force --base-params: always pass
+    # --base-params pi05_clean_spill_v2_3999/params.
+    TrainConfig(
+        name="pi05_clean_spill_wmdagger_v1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/clean_spill_wmdagger_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_clean_spill",
+                                asset_id="tri/clean_spill_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_clean_spill_v2_3999/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=400,
+        batch_size=96,
+        fsdp_devices=2,
+        save_interval=50,
+        keep_period=50,
+        val_fraction=0.05,
+        val_interval=50,
+    ),
+    # <<< WM-DAgger clean spill <<<
+    # >>> WM-DAgger pack lunch (2026-12-15) >>>
+    # WM-DAgger on pack lunch (open-world scripts/wm_dagger/pack_*.py, ~/wm_dagger/pack/): 62 kept out-and-back
+    # recovery episodes (2 per tri_pack_lunch TRAIN init, one arm perturbed 5-10 cm, rendered in DMD25) + the real
+    # demo continuation, mixed 50/50 with demos (test-init source episodes excluded). Init = pi0.5 pre0911 @10000
+    # (the pack-lunch DAgger base; config pi05_pack_lunch, which lives in ~/workspace/openpi). Norm stats pinned to
+    # assets/pi05_pack_lunch (a byte copy of ~/workspace/openpi/assets/pi05_pack_lunch == the checkpoint's own).
+    # No pack-lunch DAgger fine-tune exists yet, so the recipe is the clean-spill DAgger one (LR, warmup, batch 96,
+    # cosine) with the step budget scaled to the SAME ~2.15 epochs: spill 400 x 96 over ~17.9k rows -> pack ~57k rows.
+    # Name has no "_dagger" token: always pass --base-params pi05_pack_lunch_pre0911_10000/params.
+    TrainConfig(
+        name="pi05_pack_lunch_wmdagger_v1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/pack_lunch_wmdagger_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_pack_lunch",
+                                asset_id="tri/pack_lunch_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_pack_lunch_pre0911_10000/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=1300,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=1300,
+        batch_size=96,
+        fsdp_devices=8,
+        save_interval=100,
+        keep_period=100,
+        val_fraction=0.05,
+        val_interval=100,
+    ),
+    # <<< WM-DAgger pack lunch <<<
+    # >>> Agent-DAgger pack lunch (2026-12-16) >>>
+    # LLM agent-DAgger on pack lunch (open-world scripts/agent_dagger_pack9.py, ~/agent_dagger_pack_v7/takes/full): 2 takes
+    # on each of the 31 tri_pack_lunch TRAIN inits, pi0.5 pre0911@10000 corrected by the v9 agent inside the ft2k_50 WM
+    # (policy blocks + agent blocks, rewound failures baked out), converted with convert_dagger_to_lerobot's own rows,
+    # mixed 50/50 by rows with real demos (test-init source episodes excluded; demos cycled to reach 50/50).
+    # Built by scripts/wm_dagger/pack_agentdagger_build.py. Recipe = pi05_pack_lunch_wmdagger_v1 (LR, warmup, bs96,
+    # pinned norm stats), steps sized to ~3 epochs of the mix (overnight brief); save + val every 100, every save kept.
+    # Name has no "_dagger" token: always pass --base-params pi05_pack_lunch_pre0911_10000/params.
+    TrainConfig(
+        name="pi05_pack_lunch_agentdagger_v1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/pack_lunch_agentdagger_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_pack_lunch",
+                                asset_id="tri/pack_lunch_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_pack_lunch_pre0911_10000/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=50,
+            peak_lr=1.73e-5,
+            decay_steps=2400,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=2400,
+        batch_size=96,
+        fsdp_devices=8,
+        save_interval=100,
+        keep_period=100,
+        val_fraction=0.05,
+        val_interval=100,
+    ),
+    # <<< Agent-DAgger pack lunch <<<
+    # >>> WM-DAgger bike rotor (2026-12-15) >>>
+    # WM-DAgger on bike rotor (open-world scripts/wm_dagger/bike_*.py, ~/wm_dagger/bike/): 60 kept out-and-back recovery
+    # episodes (2 per source: 28 successful teleop demos + the 2 successful tri_bike_rotor train rollouts 12/19; one arm
+    # perturbed 5-10 cm in free space, rendered in the LBM ach_cont_4500 WM) + 40 real continuation rows, mixed 50/50 with
+    # teleop demos. Recipe = pi05_bike_rotor_dagger (the most recent bike pi0.5 fine-tune): init v5, 2000 x 32, cosine
+    # 1e-5 / warmup 100; only saves are denser (every 250, kept) because round 1 lost everything after step 1000.
+    # Name has no "_dagger" token: always pass --base-params pi05_bike_rotor_v5/params.
+    TrainConfig(
+        name="pi05_bike_rotor_wmdagger_v1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/bike_rotor_wmdagger_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_bike_rotor",
+                                asset_id="tri/bike_rotor_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_bike_rotor_v5/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=1e-5,
+            decay_steps=2_000,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=2_000,
+        batch_size=32,
+        fsdp_devices=2,
+        save_interval=250,
+        keep_period=250,
+        val_fraction=0.05,
+        val_interval=250,
+    ),
+    # <<< WM-DAgger bike rotor <<<
+    # >>> agent-DAgger bike rotor (v2.9) >>>
+    # Same recipe as pi05_bike_rotor_wmdagger_v1 (pinned v5 norm stats, init v5@29999), 50/50 mix with teleop demos.
+    # vA = 30 train inits x 2 continuous P1->P2 rollouts; vB = 30 WM-DAgger sources x 2 x (P1, P2, P3).
+    # Steps = ~3 epochs of the mix at bs32; keep_period == save_interval so every checkpoint is kept.
+    TrainConfig(
+        name="pi05_bike_rotor_agentdagger_vA_v1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/bike_rotor_agentdagger_vA_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_bike_rotor",
+                                asset_id="tri/bike_rotor_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_bike_rotor_v5/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=1e-5,
+            decay_steps=5_200,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=5_200,
+        batch_size=32,
+        fsdp_devices=2,
+        save_interval=260,
+        keep_period=260,
+        val_fraction=0.05,
+        val_interval=260,
+    ),
+    TrainConfig(
+        name="pi05_bike_rotor_agentdagger_vB_v1",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=16),
+        data=LeRobotBikeRotorDataConfig(
+            repo_id="tri/bike_rotor_agentdagger_vB_mix50_v1",
+            assets=AssetsConfig(assets_dir="assets/pi05_bike_rotor",
+                                asset_id="tri/bike_rotor_cartesian"),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(_DAGGER_POLICIES + "pi05_bike_rotor_v5/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=100,
+            peak_lr=1e-5,
+            decay_steps=7_600,
+            decay_lr=1e-6,
+        ),
+        num_train_steps=7_600,
+        batch_size=32,
+        fsdp_devices=2,
+        save_interval=380,
+        keep_period=380,
+        val_fraction=0.05,
+        val_interval=380,
+    ),
+    # <<< agent-DAgger bike rotor (v2.9) <<<
     #
     # Policy DAgger on breakfast table. Same recipe again; see pi05_bike_rotor_dagger for the
     # reasoning behind the pinned assets and the non-base weight_loader.

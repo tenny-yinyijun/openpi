@@ -47,6 +47,11 @@ INSTANCE_MAPPER = {
 QUEUE_MAP = {
     ("cv", "cv-wfm", "cv-p5en", "cv-wfm-p5en"): ("fss-cv-wfm-p5en-48xlarge-us-west-2", "p5en"),
     ("cv-spot-p5", "cv-spot", "cv-p5en-spot"): ("fss-cv-wfm-spot-p5en-48xlarge-us-west-2", "p5en"),
+    # H100 spot (ml.p5.48xlarge, 8x80GB). Same account as the p5en spot queue. 80GB vs
+    # p5en's 141GB: a full pi05 fine-tune at batch_size=32 needs ~70GB on ONE device, so
+    # anything landing here must shard (--fsdp-devices = GPU count, which the entrypoint
+    # already defaults to) rather than run the single-device layout.
+    ("cv-spot-p5-h100", "cv-wfm-spot-p5", "cv-spot-h100"): ("fss-cv-wfm-spot-p5-48xlarge-us-west-2", "p5"),
     ("cv-spot-p6", "cv-p6-spot"): ("fss-cv-wfm-spot-p6-b200-48xlarge-us-west-2", "p6"),
 }
 
@@ -76,6 +81,30 @@ TAGS = [
     {"Key": "tri.project", "Value": os.environ.get("TRI_PROJECT", "MM:PJ-0077")},
     {"Key": "tri.owner.email", "Value": os.environ.get("TRI_OWNER_EMAIL", "CHANGE.ME@tri.global")},
 ]
+
+
+def _tag_owner_as_submitter(boto_session):
+    """Set ``tri.owner.email`` to the SSO identity that submits the job, or refuse to submit.
+
+    The Batch permission sets only allow stop/cancel/update on a job whose tag equals the
+    caller's SSO email (``first.last.pi@tri.global`` here), so a job tagged from a stale
+    TRI_OWNER_EMAIL (e.g. ``first.last@``) can never be cancelled by its owner. A non-SSO
+    caller (e.g. the ml-dgx-bot keys from identity/aws.sh) has no email to tag with."""
+    try:
+        arn = boto_session.client("sts").get_caller_identity()["Arn"]
+    except Exception as e:
+        raise SystemExit(f"tri.owner.email: sts lookup failed ({e!r}); refusing to submit a job that "
+                         f"might not be cancellable. Run `aws sso login` and retry.")
+    who = arn.rsplit("/", 1)[-1]
+    if ":assumed-role/AWSReservedSSO_" not in arn or "@" not in who:
+        raise SystemExit(f"tri.owner.email: submitting identity {arn} is not an SSO user, so the job "
+                         f"can't be tagged with an owner who can cancel it. Unset AWS_ACCESS_KEY_ID/"
+                         f"AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN and use an SSO profile.")
+    if who != TAGS[1]["Value"]:
+        print(f"tri.owner.email: TRI_OWNER_EMAIL={TAGS[1]['Value']!r} != submitting identity {who!r}; "
+              f"tagging the job as {who!r} so it stays cancellable")
+        TAGS[1]["Value"] = who
+
 
 S3_ROOT = "s3://tri-ml-sandbox-16011-us-west-2-datasets/openpi"
 # FastFile prefixes REQUIRE a trailing slash. dataset prefix contains <repo_id>/... so
@@ -159,6 +188,14 @@ def parse_args():
     p.add_argument("--max-run-hours", default=None, type=float)
     p.add_argument("--s3-dataset", default=S3_DATASET, help="S3 prefix mounted as HF_LEROBOT_HOME")
     p.add_argument("--s3-base-ckpt", default=S3_BASE_CKPT, help="S3 prefix with {pi0_base,pi05_base}/params")
+    p.add_argument("--base-params", default=None,
+                   help="Params dir to initialize from, RELATIVE to the base_ckpt channel "
+                        "(e.g. pi05_clean_spill_v2_3999/params). Required for *_dagger configs, "
+                        "which continue a fine-tuned policy rather than pi0/pi05_base.")
+    p.add_argument("--num-workers", default=None, type=int, help="openpi dataloader workers")
+    p.add_argument("--resume", action="store_true",
+                   help="Resume from the checkpoints already in checkpoint_s3_uri (same --name) "
+                        "instead of overwriting them.")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args()
 
@@ -195,6 +232,7 @@ def main():
         boto_session=boto3.session.Session(region_name=args.region, profile_name=args.profile),
         default_bucket=acfg["s3_bucket"],
     )
+    _tag_owner_as_submitter(sagemaker_session.boto_session)
 
     base_job_name = f"{args.user}-{NAME}"
     if args.name is None:
@@ -211,7 +249,20 @@ def main():
     max_run = int(args.max_run_hours * 3600) if args.max_run_hours else acfg["max_run"]
     max_wait = (max_run + 72 * 3600) if args.spot_instance else None
 
+    if "_dagger" in args.config and not args.base_params:
+        raise SystemExit(
+            f"{args.config} continues a fine-tuned policy, not pi0/pi05_base. Pass "
+            "--base-params <dir>/params (relative to --s3-base-ckpt) so the entrypoint "
+            "loads the right weights instead of silently defaulting to the base model."
+        )
+
     hyperparameters = {"config": args.config, "exp_name": exp_name}
+    if args.base_params:
+        hyperparameters["base_params"] = args.base_params
+    if args.num_workers is not None:
+        hyperparameters["num_workers"] = args.num_workers
+    if args.resume:
+        hyperparameters["resume"] = 1
 
     environment = {
         "WANDB_API_KEY": resolve_wandb_api_key(),
@@ -248,10 +299,15 @@ def main():
     table.add_row("Max runtime", f"{max_run}s (~{max_run / 3600:.1f}h)")
     table.add_row("Dataset S3", args.s3_dataset)
     table.add_row("Base ckpt S3", args.s3_base_ckpt)
+    table.add_row("Init from", args.base_params or f"(auto: {'pi05' if args.config.startswith('pi05_') else 'pi0'}_base/params)")
     table.add_row("Checkpoint S3", checkpoint_s3_uri)
     print(table)
 
-    disable_profiler = "p6-b200" in instance_type
+    # SageMaker Debugger AND Profiler are both refused with a 400 ("in maintenance mode and
+    # is not available to new customers") since 2026-08-16, and the SDK attaches a default
+    # config for each to every payload. The job then dies in Batch as FAILED within a minute
+    # with no SageMaker training job and no CloudWatch stream. Nothing here reads their output.
+    disable_profiler = True
     estimator = PyTorch(
         entry_point="sagemaker/entrypoint.sh",
         sagemaker_session=sagemaker_session,
@@ -263,6 +319,7 @@ def main():
         output_path=output_s3, job_name=job_name,
         checkpoint_s3_uri=checkpoint_s3_uri, checkpoint_local_path="/opt/ml/checkpoints",
         code_location=output_s3, distribution=None, disable_profiler=disable_profiler,
+        debugger_hook_config=False,
         max_run=max_run, max_wait=max_wait, environment=environment,
         keep_alive_period_in_seconds=None if args.spot_instance else 300,
         volume_size=acfg["volume_size"], train_volume_size=acfg["volume_size"],
